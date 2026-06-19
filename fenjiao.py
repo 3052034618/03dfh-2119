@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-剧本杀轻量分角助手 - 命令行版
+剧本杀轻量分角助手 - 命令行版 v2
 面向 DM、车头、剧本杀群管理员
+支持文件导入导出、临时换人、增强解释
 """
 
 import sys
+import os
+import csv
 import itertools
 from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Optional
@@ -13,9 +16,9 @@ from typing import List, Dict, Tuple, Optional
 
 @dataclass
 class Character:
-    code: str          
-    gender: str        
-    tags: List[str]    
+    code: str
+    gender: str
+    tags: List[str]
     is_killer: bool = False
     is_lead: bool = False
     is_emotional_heavy: bool = False
@@ -35,6 +38,7 @@ class Player:
     no_emotional_heavy: bool = False
     can_be_killer: bool = False
     wants_killer: bool = False
+    rejects_killer: bool = False
     wants_lead: bool = False
     no_lead: bool = False
 
@@ -46,24 +50,24 @@ class Assignment:
     reasons: List[str]
     conflicts: List[str]
 
+    @property
+    def quality(self) -> str:
+        if self.score >= 130:
+            return "strong"
+        elif self.score >= 100:
+            return "ok"
+        elif self.score >= 70:
+            return "weak"
+        else:
+            return "bad"
+
 # ===================== 标签体系 =====================
 
 TAG_CATEGORIES = {
-    "推理": "type",
-    "情感": "type",
-    "欢乐": "type",
-    "恐怖": "type",
-    "机制": "type",
-    "阵营": "type",
-    "硬核": "type",
-    "还原": "type",
-    "沉浸": "type",
-    "治愈": "type",
-    "撕逼": "type",
-    "烧脑": "type",
+    "推理": "type", "情感": "type", "欢乐": "type", "恐怖": "type",
+    "机制": "type", "阵营": "type", "硬核": "type", "还原": "type",
+    "沉浸": "type", "治愈": "type", "撕逼": "type", "烧脑": "type",
 }
-
-GENDER_MAP = {"男": "male", "女": "female", "m": "male", "f": "female", "male": "male", "female": "female"}
 
 def parse_gender(s: str) -> str:
     s = s.strip().lower()
@@ -72,6 +76,13 @@ def parse_gender(s: str) -> str:
     if s in ("女", "f", "female", "女生", "美女"):
         return "female"
     return ""
+
+def gender_display(g: str) -> str:
+    if g == "male":
+        return "男"
+    if g == "female":
+        return "女"
+    return "?"
 
 # ===================== 评分算法 =====================
 
@@ -82,7 +93,6 @@ def calculate_match(player: Player, char: Character) -> Tuple[float, List[str], 
     reasons = []
     conflicts = []
 
-    # 性别 / 反串
     if player.gender and char.gender:
         if player.gender != char.gender:
             if player.no_cross_play:
@@ -95,7 +105,6 @@ def calculate_match(player: Player, char: Character) -> Tuple[float, List[str], 
             score += 5
             reasons.append("性别匹配")
 
-    # 新手友好
     if player.is_newbie:
         if char.is_newbie_friendly is True:
             score += 20
@@ -104,7 +113,6 @@ def calculate_match(player: Player, char: Character) -> Tuple[float, List[str], 
             score -= 25
             conflicts.append("新手玩家分到了非新手友好角色")
 
-    # 凶手位
     if char.is_killer:
         if player.wants_killer:
             score += 30
@@ -112,11 +120,13 @@ def calculate_match(player: Player, char: Character) -> Tuple[float, List[str], 
         elif player.can_be_killer:
             score += 5
             reasons.append("可接受凶手")
+        elif player.rejects_killer:
+            score -= 80
+            conflicts.append("明确拒绝凶手位")
         else:
             score -= 50
             conflicts.append("玩家未明确接受凶手位")
 
-    # C位 / 主导位
     if char.is_lead:
         if player.wants_lead:
             score += 20
@@ -127,7 +137,6 @@ def calculate_match(player: Player, char: Character) -> Tuple[float, List[str], 
         else:
             score += 3
 
-    # 情感重压
     if char.is_emotional_heavy:
         if player.no_emotional_heavy:
             score -= 60
@@ -135,7 +144,6 @@ def calculate_match(player: Player, char: Character) -> Tuple[float, List[str], 
         else:
             score += 2
 
-    # 想轻松
     if player.want_relaxed:
         heavy_tags = {"硬核", "烧脑", "恐怖", "情感重压"}
         if heavy_tags & set(char.tags):
@@ -144,7 +152,6 @@ def calculate_match(player: Player, char: Character) -> Tuple[float, List[str], 
             score += 8
             reasons.append("节奏相对轻松")
 
-    # 标签匹配：想要
     char_tag_set = set(char.tags)
     for want in player.wants:
         if want in char_tag_set:
@@ -153,13 +160,11 @@ def calculate_match(player: Player, char: Character) -> Tuple[float, List[str], 
         else:
             score -= 5
 
-    # 标签匹配：拒绝
     for reject in player.rejects:
         if reject in char_tag_set:
             score -= 40
             conflicts.append(f"踩雷标签：{reject}")
 
-    # 标签匹配：可接受（轻微加分）
     for accept in player.accepts:
         if accept in char_tag_set:
             score += 8
@@ -168,7 +173,9 @@ def calculate_match(player: Player, char: Character) -> Tuple[float, List[str], 
 
 # ===================== 分配算法 =====================
 
-def find_best_assignments(players: List[Player], characters: List[Character], top_n: int = 3) -> List[List[Assignment]]:
+def find_best_assignments(players: List[Player], characters: List[Character],
+                          top_n: int = 3,
+                          fixed: Optional[Dict[int, int]] = None) -> List[List[Assignment]]:
     n = len(players)
     m = len(characters)
     if n > m:
@@ -184,14 +191,23 @@ def find_best_assignments(players: List[Player], characters: List[Character], to
             reason_matrix[(i, j)] = r
             conflict_matrix[(i, j)] = cf
 
+    fixed = fixed or {}
+    fixed_char_indices = set(fixed.values())
+    free_player_indices = [i for i in range(n) if i not in fixed]
+    free_char_indices = [j for j in range(m) if j not in fixed_char_indices]
+
     best_plans = []
 
-    char_indices = list(range(m))
-    for combo in itertools.permutations(char_indices, n):
+    for combo in itertools.permutations(free_char_indices, len(free_player_indices)):
         total_score = 0
         assignments = []
         valid = True
-        for player_idx, char_idx in enumerate(combo):
+
+        all_mapping = dict(fixed)
+        for pi, ci in zip(free_player_indices, combo):
+            all_mapping[pi] = ci
+
+        for player_idx, char_idx in all_mapping.items():
             s = score_matrix[(player_idx, char_idx)]
             if s < 0:
                 valid = False
@@ -204,20 +220,26 @@ def find_best_assignments(players: List[Player], characters: List[Character], to
                 reasons=reason_matrix[(player_idx, char_idx)],
                 conflicts=conflict_matrix[(player_idx, char_idx)],
             ))
+
         if not valid:
             continue
 
+        assignments.sort(key=lambda a: a.player.name)
         best_plans.append((total_score, assignments))
         best_plans.sort(key=lambda x: -x[0])
         if len(best_plans) > top_n:
             best_plans = best_plans[:top_n]
 
     if not best_plans:
-        # 放宽条件，允许负分方案
-        for combo in itertools.permutations(char_indices, n):
+        for combo in itertools.permutations(free_char_indices, len(free_player_indices)):
             total_score = 0
             assignments = []
-            for player_idx, char_idx in enumerate(combo):
+
+            all_mapping = dict(fixed)
+            for pi, ci in zip(free_player_indices, combo):
+                all_mapping[pi] = ci
+
+            for player_idx, char_idx in all_mapping.items():
                 s = score_matrix[(player_idx, char_idx)]
                 total_score += s
                 assignments.append(Assignment(
@@ -227,6 +249,8 @@ def find_best_assignments(players: List[Player], characters: List[Character], to
                     reasons=reason_matrix[(player_idx, char_idx)],
                     conflicts=conflict_matrix[(player_idx, char_idx)],
                 ))
+
+            assignments.sort(key=lambda a: a.player.name)
             best_plans.append((total_score, assignments))
             best_plans.sort(key=lambda x: -x[0])
             if len(best_plans) > top_n:
@@ -236,37 +260,38 @@ def find_best_assignments(players: List[Player], characters: List[Character], to
 
 # ===================== 玩家偏好解析 =====================
 
-PREFERENCE_KEYWORDS = {
-    "拒绝反串": ("no_cross_play", True),
-    "不反串": ("no_cross_play", True),
-    "可反串": ("no_cross_play", False),
-    "可接受反串": ("no_cross_play", False),
-    "新手": ("is_newbie", True),
-    "萌新": ("is_newbie", True),
-    "老手": ("is_newbie", False),
-    "想轻松": ("want_relaxed", True),
-    "要轻松": ("want_relaxed", True),
-    "轻松": ("want_relaxed", True),
-    "不要情感重压": ("no_emotional_heavy", True),
-    "拒绝情感": ("no_emotional_heavy", True),
-    "不要情感": ("no_emotional_heavy", True),
-    "情感重压": ("wants", "情感"),
-    "可接受凶手": ("can_be_killer", True),
-    "可以凶手": ("can_be_killer", True),
-    "接受凶手": ("can_be_killer", True),
-    "想要凶手": ("wants_killer", True),
-    "想玩凶手": ("wants_killer", True),
-    "要凶手": ("wants_killer", True),
-    "凶手": ("accepts", "凶手"),
-    "不要凶手": ("can_be_killer", False),
-    "拒绝凶手": ("can_be_killer", False),
-    "想要C位": ("wants_lead", True),
-    "想C": ("wants_lead", True),
-    "要C位": ("wants_lead", True),
-    "不要C位": ("no_lead", True),
-    "拒绝C位": ("no_lead", True),
-    "不C": ("no_lead", True),
-}
+PREFERENCE_KEYWORDS = [
+    ("拒绝反串", ("no_cross_play", True)),
+    ("不反串", ("no_cross_play", True)),
+    ("可接受反串", ("no_cross_play", False)),
+    ("可反串", ("no_cross_play", False)),
+    ("新手", ("is_newbie", True)),
+    ("萌新", ("is_newbie", True)),
+    ("老手", ("is_newbie", False)),
+    ("想轻松", ("want_relaxed", True)),
+    ("要轻松", ("want_relaxed", True)),
+    ("轻松", ("want_relaxed", True)),
+    ("不要情感重压", ("no_emotional_heavy", True)),
+    ("拒绝情感", ("no_emotional_heavy", True)),
+    ("不要情感", ("no_emotional_heavy", True)),
+    ("情感重压", ("wants", "情感")),
+    ("可接受凶手", ("can_be_killer", True)),
+    ("可以凶手", ("can_be_killer", True)),
+    ("接受凶手", ("can_be_killer", True)),
+    ("想要凶手", ("wants_killer", True)),
+    ("想玩凶手", ("wants_killer", True)),
+    ("不要凶手", ("rejects_killer", True)),
+    ("拒绝凶手", ("rejects_killer", True)),
+    ("怕凶手", ("rejects_killer", True)),
+    ("要凶手", ("wants_killer", True)),
+    ("凶手", ("accepts", "凶手")),
+    ("不要C位", ("no_lead", True)),
+    ("拒绝C位", ("no_lead", True)),
+    ("不C", ("no_lead", True)),
+    ("想要C位", ("wants_lead", True)),
+    ("想C", ("wants_lead", True)),
+    ("要C位", ("wants_lead", True)),
+]
 
 def parse_player_preference(name: str, pref_text: str) -> Player:
     player = Player(name=name.strip())
@@ -279,7 +304,8 @@ def parse_player_preference(name: str, pref_text: str) -> Player:
 
     for part in parts:
         matched = False
-        for kw, (attr, val) in PREFERENCE_KEYWORDS.items():
+        sorted_kws = sorted(PREFERENCE_KEYWORDS, key=lambda x: -len(x[0]))
+        for kw, (attr, val) in sorted_kws:
             if kw in part:
                 if attr in ("wants", "rejects", "accepts"):
                     getattr(player, attr).append(val)
@@ -315,7 +341,7 @@ def parse_player_preference(name: str, pref_text: str) -> Player:
 
 def parse_character(line: str) -> Optional[Character]:
     line = line.strip()
-    if not line:
+    if not line or line.startswith("#"):
         return None
 
     parts = [p.strip() for p in line.replace("，", " ").replace("、", " ").split() if p.strip()]
@@ -362,19 +388,225 @@ def parse_character(line: str) -> Optional[Character]:
                 break
 
     return Character(
-        code=code,
-        gender=gender,
-        tags=tags,
-        is_killer=is_killer,
-        is_lead=is_lead,
+        code=code, gender=gender, tags=tags,
+        is_killer=is_killer, is_lead=is_lead,
         is_emotional_heavy=is_emotional_heavy,
-        is_newbie_friendly=is_newbie_friendly,
-        desc=desc,
+        is_newbie_friendly=is_newbie_friendly, desc=desc,
     )
+
+# ===================== 文件导入 =====================
+
+def import_characters_txt(filepath: str) -> List[Character]:
+    characters = []
+    with open(filepath, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            c = parse_character(line)
+            if c:
+                characters.append(c)
+    return characters
+
+def import_characters_csv(filepath: str) -> List[Character]:
+    characters = []
+    with open(filepath, "r", encoding="utf-8-sig") as f:
+        reader = csv.reader(f)
+        for row in reader:
+            if not row or row[0].strip().startswith("#"):
+                continue
+            line = " ".join(row)
+            c = parse_character(line)
+            if c:
+                characters.append(c)
+    return characters
+
+def import_characters(filepath: str) -> List[Character]:
+    ext = os.path.splitext(filepath)[1].lower()
+    if ext == ".csv":
+        return import_characters_csv(filepath)
+    return import_characters_txt(filepath)
+
+def import_players_txt(filepath: str) -> List[Player]:
+    players = []
+    with open(filepath, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if " " in line or "\t" in line:
+                sep = "\t" if "\t" in line else " "
+                parts = line.split(sep, 1)
+                name = parts[0].strip()
+                pref = parts[1].strip() if len(parts) > 1 else ""
+            else:
+                name = line
+                pref = ""
+            players.append(parse_player_preference(name, pref))
+    return players
+
+def import_players_csv(filepath: str) -> List[Player]:
+    players = []
+    with open(filepath, "r", encoding="utf-8-sig") as f:
+        reader = csv.reader(f)
+        for row in reader:
+            if not row or row[0].strip().startswith("#"):
+                continue
+            name = row[0].strip()
+            pref = row[1].strip() if len(row) > 1 else ""
+            players.append(parse_player_preference(name, pref))
+    return players
+
+def import_players(filepath: str) -> List[Player]:
+    ext = os.path.splitext(filepath)[1].lower()
+    if ext == ".csv":
+        return import_players_csv(filepath)
+    return import_players_txt(filepath)
+
+# ===================== 文件导出 =====================
+
+def export_results(filepath: str, script_name: str,
+                   characters: List[Character], players: List[Player],
+                   plans: List[List[Assignment]], wechat_text: str,
+                   summary_text: str = ""):
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write(f"剧本：{script_name}\n")
+        f.write(f"角色数：{len(characters)}  玩家数：{len(players)}\n\n")
+
+        f.write("【角色列表】\n")
+        for c in characters:
+            g = gender_display(c.gender)
+            extras = []
+            if c.is_killer: extras.append("凶手")
+            if c.is_lead: extras.append("C位")
+            if c.is_emotional_heavy: extras.append("情感重压")
+            if c.is_newbie_friendly is True: extras.append("新手友好")
+            if c.is_newbie_friendly is False: extras.append("非新手")
+            extra_str = " ".join(extras)
+            f.write(f"  [{g}] {c.code} {' '.join(c.tags)} {extra_str}\n")
+        f.write("\n")
+
+        f.write("【玩家偏好】\n")
+        for p in players:
+            f.write(f"  {format_player_summary(p)}\n")
+        f.write("\n")
+
+        for idx, plan in enumerate(plans, start=1):
+            f.write(f"\n{'='*50}\n")
+            f.write(f"  方案{idx}：{'主方案' if idx == 1 else f'备选{idx-1}'}\n")
+            f.write(f"{'='*50}\n\n")
+            for a in plan:
+                q = quality_label(a.quality)
+                f.write(f"{a.player.name} → {a.character.code}（{a.score:.0f}分 {q}）\n")
+                if a.reasons:
+                    f.write(f"  理由：{'; '.join(a.reasons)}\n")
+                if a.conflicts:
+                    f.write(f"  冲突：{'; '.join(a.conflicts)}\n")
+                f.write("\n")
+
+        if summary_text:
+            f.write(f"\n{'='*50}\n")
+            f.write("  整体分析\n")
+            f.write(f"{'='*50}\n\n")
+            f.write(summary_text)
+            f.write("\n")
+
+        f.write(f"\n{'='*50}\n")
+        f.write("  微信群确认文案\n")
+        f.write(f"{'='*50}\n\n")
+        f.write(wechat_text)
+        f.write("\n")
+
+    return filepath
+
+def export_input_template(filepath: str):
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write("# 角色列表（每行一个，格式：角色代号 性别 标签...）\n")
+        f.write("# 示例：\n")
+        f.write("# 阿宁 女 推理 硬核 凶手 C位 非新手\n")
+        f.write("# 慕白 男 推理 还原 新手友好\n")
+        f.write("\n")
+        f.write("# 玩家偏好（每行一个，格式：玩家名 偏好1/偏好2/...）\n")
+        f.write("# 示例：\n")
+        f.write("# 阿宁 想要推理/拒绝反串/可接受凶手\n")
+        f.write("# 小周 新手/想轻松/不要情感重压\n")
 
 # ===================== 输出格式化 =====================
 
-def print_plan(assignments: List[Assignment], plan_name: str = "主方案"):
+def quality_label(q: str) -> str:
+    return {"strong": "🟢强匹配", "ok": "🟡一般", "weak": "🟠勉强", "bad": "🔴冲突"}[q]
+
+def format_player_summary(p: Player) -> str:
+    info = []
+    if p.gender:
+        info.append(gender_display(p.gender))
+    info.append("新手" if p.is_newbie else "老手")
+    info.append("拒反串" if p.no_cross_play else "可反串")
+    if p.want_relaxed: info.append("想轻松")
+    if p.no_emotional_heavy: info.append("拒情感重压")
+    if p.wants: info.append("想要:" + ",".join(p.wants))
+    if p.rejects: info.append("拒绝:" + ",".join(p.rejects))
+    if p.accepts: info.append("接受:" + ",".join(p.accepts))
+    if p.wants_killer: info.append("要凶手")
+    elif p.rejects_killer: info.append("拒凶手")
+    elif p.can_be_killer: info.append("可凶手")
+    else: info.append("凶手未表态")
+    if p.wants_lead: info.append("要C位")
+    elif p.no_lead: info.append("拒C位")
+    return f"{p.name}: {' | '.join(info)}"
+
+def generate_summary(assignments: List[Assignment], plan_name: str = "主方案") -> str:
+    lines = []
+    strong = [a for a in assignments if a.quality == "strong"]
+    ok = [a for a in assignments if a.quality == "ok"]
+    weak = [a for a in assignments if a.quality == "weak"]
+    bad = [a for a in assignments if a.quality == "bad"]
+
+    lines.append(f"📊 {plan_name}整体分析：")
+    lines.append("")
+
+    if strong:
+        names = ", ".join(f"{a.player.name}→{a.character.code}({a.score:.0f})" for a in strong)
+        lines.append(f"  🟢 强匹配（≥130分）：{names}")
+    if ok:
+        names = ", ".join(f"{a.player.name}→{a.character.code}({a.score:.0f})" for a in ok)
+        lines.append(f"  🟡 一般匹配（100-129分）：{names}")
+    if weak:
+        names = ", ".join(f"{a.player.name}→{a.character.code}({a.score:.0f})" for a in weak)
+        lines.append(f"  🟠 勉强安排（70-99分）：{names}")
+    if bad:
+        names = ", ".join(f"{a.player.name}→{a.character.code}({a.score:.0f})" for a in bad)
+        lines.append(f"  🔴 存在冲突（<70分）：{names}")
+
+    dm_confirm = []
+    for a in assignments:
+        if a.conflicts:
+            dm_confirm.append(f"{a.player.name}（{'; '.join(a.conflicts)}）")
+    if dm_confirm:
+        lines.append("")
+        lines.append(f"  ⚠️ 需DM人工确认：{', '.join(dm_confirm)}")
+    else:
+        lines.append("")
+        lines.append("  ✅ 无需额外确认，方案可直接执行")
+
+    total = sum(a.score for a in assignments)
+    lines.append(f"\n  方案总分：{total:.0f}  人均：{total/len(assignments):.0f}")
+
+    return "\n".join(lines)
+
+def diff_plans(main: List[Assignment], alt: List[Assignment], alt_name: str = "备选") -> str:
+    main_map = {a.player.name: a.character.code for a in main}
+    alt_map = {a.player.name: a.character.code for a in alt}
+    changed = []
+    for name in main_map:
+        if name in alt_map and main_map[name] != alt_map[name]:
+            changed.append(f"{name}: {main_map[name]}→{alt_map[name]}")
+    if not changed:
+        return f"  🔄 与主方案相比：无变化"
+    return f"  🔄 与主方案相比变更：{', '.join(changed)}"
+
+def print_plan(assignments: List[Assignment], plan_name: str = "主方案",
+               main_plan: Optional[List[Assignment]] = None):
     print(f"\n{'='*50}")
     print(f"  🎭 {plan_name}")
     print(f"{'='*50}")
@@ -383,9 +615,10 @@ def print_plan(assignments: List[Assignment], plan_name: str = "主方案"):
     has_conflict = any(a.conflicts for a in assignments)
 
     for a in assignments:
+        q = quality_label(a.quality)
         status = "⚠️ " if a.conflicts else "✅"
-        print(f"\n{status} {a.player.name} → 角色【{a.character.code}】")
-        print(f"   匹配分：{a.score:.0f} / 性别：{a.character.gender or '未知'}")
+        print(f"\n{status} {a.player.name} → 角色【{a.character.code}】 {q}")
+        print(f"   匹配分：{a.score:.0f} / 性别：{gender_display(a.character.gender)}")
 
         if a.reasons:
             print(f"   匹配理由：")
@@ -408,6 +641,13 @@ def print_plan(assignments: List[Assignment], plan_name: str = "主方案"):
     else:
         print(f"   ✅ 无明显冲突")
 
+    summary = generate_summary(assignments, plan_name)
+    print(f"\n{summary}")
+
+    if main_plan is not None:
+        diff = diff_plans(main_plan, assignments, plan_name)
+        print(f"\n{diff}")
+
 def print_all_plans(plans: List[List[Assignment]]):
     if not plans:
         print("❌ 没有找到可行的分配方案")
@@ -416,7 +656,7 @@ def print_all_plans(plans: List[List[Assignment]]):
     print_plan(plans[0], "主方案（推荐）")
 
     for i, plan in enumerate(plans[1:], start=2):
-        print_plan(plan, f"备选方案 {i-1}")
+        print_plan(plan, f"备选方案 {i-1}", main_plan=plans[0])
 
 # ===================== 微信群确认文案 =====================
 
@@ -431,13 +671,12 @@ def generate_wechat_text(assignments: List[Assignment], script_name: str = "") -
         char = a.character
         hints = []
         if char.gender:
-            hints.append("男" if char.gender == "male" else "女")
+            hints.append(gender_display(char.gender))
         visible_tags = [t for t in char.tags if t not in ("凶手", "C位", "情感重压", "新手友好")]
         if char.is_newbie_friendly is True:
             hints.append("新手友好")
         if visible_tags:
             hints.extend(visible_tags[:2])
-
         hint_str = " · ".join(hints) if hints else "神秘角色"
 
         lines.append(f"{idx}. @{a.player.name}")
@@ -447,8 +686,20 @@ def generate_wechat_text(assignments: List[Assignment], script_name: str = "") -
 
     lines.append("📌 请各位确认角色，有问题随时戳DM~")
     lines.append("🎮 祝大家游戏愉快！")
-
     return "\n".join(lines)
+
+# ===================== 角色显示 =====================
+
+def print_character_list(characters: List[Character]):
+    for c in characters:
+        g = gender_display(c.gender)
+        extra = []
+        if c.is_killer: extra.append("🔪凶手")
+        if c.is_lead: extra.append("⭐C位")
+        if c.is_emotional_heavy: extra.append("💧情感重")
+        if c.is_newbie_friendly is False: extra.append("⚠️非新手友好")
+        if c.is_newbie_friendly is True: extra.append("👶新手友好")
+        print(f"   [{g}] {c.code} - {' '.join(c.tags)} {' '.join(extra)}")
 
 # ===================== 命令行交互 =====================
 
@@ -461,7 +712,7 @@ BANNER = r"""
  |_____|_| |_| \___|\__|_|/ |\__,_|___/
                         _/ |          
                        |__/           
-    轻量分角助手 · 命令行版
+    轻量分角助手 · 命令行版 v2
 """
 
 def input_with_default(prompt: str, default: str = "") -> str:
@@ -470,17 +721,8 @@ def input_with_default(prompt: str, default: str = "") -> str:
         return result if result else default
     return input(prompt + ": ").strip()
 
-def interactive_mode():
-    print(BANNER)
-    print("  面向 DM / 车头 / 剧本杀群管理员")
-    print("  输入数据 → 智能匹配 → 一键复制微信群文案")
-    print()
-
-    script_name = input_with_default("📝 剧本名称（可选）", "未命名剧本")
-    print()
-
-    # 录入角色
-    print("🎭 第1步：录入角色信息")
+def build_characters_interactive() -> List[Character]:
+    print("🎭 录入角色信息")
     print("   格式：角色代号 性别 标签1 标签2 ... [凶手] [C位] [新手友好]")
     print("   示例：阿宁 女 推理 硬核 凶手 C位")
     print("   输入空行结束")
@@ -498,38 +740,17 @@ def interactive_mode():
             i += 1
         else:
             print("   ⚠️ 无法识别，请重新输入")
+    return characters
 
-    if not characters:
-        print("❌ 至少需要录入一个角色")
-        return
-
-    print(f"\n✅ 已录入 {len(characters)} 个角色：")
-    for c in characters:
-        gender_str = "男" if c.gender == "male" else ("女" if c.gender == "female" else "?")
-        extra = []
-        if c.is_killer:
-            extra.append("🔪凶手")
-        if c.is_lead:
-            extra.append("⭐C位")
-        if c.is_emotional_heavy:
-            extra.append("💧情感重")
-        if c.is_newbie_friendly is False:
-            extra.append("⚠️非新手友好")
-        extra_str = " ".join(extra)
-        print(f"   [{gender_str}] {c.code} - {' '.join(c.tags)} {extra_str}")
-
-    print()
-
-    # 录入玩家
-    print(f"👥 第2步：录入玩家偏好（共 {len(characters)} 人）")
+def build_players_interactive(count: int) -> List[Player]:
+    print(f"\n👥 录入玩家偏好（共 {count} 人）")
     print("   格式：玩家名 偏好1/偏好2/偏好3...")
-    print("   支持关键词：想要X、不要X、新手、拒绝反串、可接受凶手、想轻松、不要情感重压 等")
+    print("   支持：想要X、不要X、新手、拒绝反串、可接受凶手、想轻松、不要情感重压 等")
     print("   示例：阿宁 想要推理/拒绝反串/可接受凶手")
-    print("   示例：小周 新手/想轻松/不要情感重压")
     print()
 
     players = []
-    for i in range(len(characters)):
+    for i in range(count):
         while True:
             line = input(f"  玩家{i+1}: ").strip()
             if not line:
@@ -537,59 +758,234 @@ def interactive_mode():
                     break
                 print("   ⚠️ 请至少输入一个玩家")
                 continue
-
             if " " in line:
                 name, pref = line.split(" ", 1)
             else:
                 name = line
                 pref = ""
+            players.append(parse_player_preference(name, pref))
+            break
+        if len(players) >= count:
+            break
+    return players
 
-            player = parse_player_preference(name, pref)
-            players.append(player)
+def swap_mode(plans: List[List[Assignment]], characters: List[Character],
+              players: List[Player], script_name: str):
+    if not plans:
+        print("❌ 当前没有方案可调整")
+        return plans, players
+
+    current_plan = plans[0]
+    print(f"\n{'='*50}")
+    print("  🔄 临时换人 / 鸽车模式")
+    print(f"{'='*50}")
+    print("  当前分配：")
+    for a in current_plan:
+        q = quality_label(a.quality)
+        print(f"    {a.player.name} → {a.character.code} {q}")
+    print()
+    print("  命令：")
+    print("    remove 玩家名    — 鸽车（移除玩家）")
+    print("    add 玩家名 偏好  — 补位（新增玩家）")
+    print("    swap 玩家名 偏好 — 换人（替换某玩家偏好）")
+    print("    done             — 完成调整，重新生成方案")
+    print("    cancel           — 取消，回到原方案")
+    print()
+
+    new_players = list(players)
+    new_chars = list(characters)
+    changed = True
+
+    while changed:
+        changed = False
+        cmd = input("  > ").strip()
+        if not cmd:
+            continue
+
+        if cmd.lower() == "done":
             break
-        if len(players) >= len(characters):
-            break
+        if cmd.lower() == "cancel":
+            print("  ↩️ 取消调整，保持原方案")
+            return plans, players
+
+        parts = cmd.split(None, 1)
+        action = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if action == "remove":
+            target = arg
+            found = None
+            for i, p in enumerate(new_players):
+                if p.name == target:
+                    found = i
+                    break
+            if found is not None:
+                removed = new_players.pop(found)
+                print(f"  🚪 {removed.name} 已退出")
+                changed = True
+            else:
+                print(f"  ⚠️ 未找到玩家：{target}")
+
+        elif action == "add":
+            if not arg:
+                print("  ⚠️ 格式：add 玩家名 偏好1/偏好2/...")
+                continue
+            if " " in arg:
+                pname, ppref = arg.split(" ", 1)
+            else:
+                pname = arg
+                ppref = ""
+            new_player = parse_player_preference(pname, ppref)
+            new_players.append(new_player)
+            print(f"  🆕 {new_player.name} 已加入：{format_player_summary(new_player)}")
+            changed = True
+
+        elif action == "swap":
+            if not arg:
+                print("  ⚠️ 格式：swap 玩家名 新偏好")
+                continue
+            if " " in arg:
+                pname, ppref = arg.split(" ", 1)
+            else:
+                pname = arg
+                ppref = ""
+            found = None
+            for i, p in enumerate(new_players):
+                if p.name == pname:
+                    found = i
+                    break
+            if found is not None:
+                new_player = parse_player_preference(pname, ppref)
+                new_players[found] = new_player
+                print(f"  🔄 {pname} 偏好已更新：{format_player_summary(new_player)}")
+                changed = True
+            else:
+                print(f"  ⚠️ 未找到玩家：{pname}，使用add新增")
+        else:
+            print("  ⚠️ 未知命令，输入 remove/add/swap/done/cancel")
+
+    if len(new_players) > len(new_chars):
+        print(f"❌ 玩家({len(new_players)})超过角色({len(new_chars)})，无法分配")
+        return plans, players
+
+    fixed = {}
+    used_chars = set()
+    current_map = {a.player.name: a.character.code for a in current_plan}
+    new_player_names = {p.name for p in new_players}
+
+    for p in new_players:
+        if p.name in current_map and p.name in new_player_names:
+            old_char_code = current_map[p.name]
+            for j, c in enumerate(new_chars):
+                if c.code == old_char_code and j not in used_chars:
+                    old_p = None
+                    for op in players:
+                        if op.name == p.name:
+                            old_p = op
+                            break
+                    if old_p and same_preference(old_p, p):
+                        pi = new_players.index(p)
+                        fixed[pi] = j
+                        used_chars.add(j)
+                    break
+
+    print(f"\n🔄 正在重新匹配（{len(fixed)} 人保持原角色）...")
+    try:
+        new_plans = find_best_assignments(new_players, new_chars, top_n=3, fixed=fixed if fixed else None)
+    except ValueError as e:
+        print(f"❌ {e}")
+        return plans, players
+
+    if not new_plans:
+        print("❌ 无法找到可行方案")
+        return plans, players
+
+    print_all_plans(new_plans)
+
+    wechat_text = generate_wechat_text(new_plans[0], script_name)
+    print(f"\n{'='*50}")
+    print("  💬 更新后微信群确认文案")
+    print(f"{'='*50}")
+    print()
+    print(wechat_text)
+
+    confirm = input_with_default("\n  采用新方案？(y/n)", "y")
+    if confirm.lower() in ("y", "yes", "是"):
+        print("  ✅ 已采用新方案")
+        return new_plans, new_players
+    else:
+        print("  ↩️ 保持原方案")
+        return plans, players
+
+def same_preference(p1: Player, p2: Player) -> bool:
+    return (p1.wants == p2.wants and p1.rejects == p2.rejects and
+            p1.accepts == p2.accepts and p1.is_newbie == p2.is_newbie and
+            p1.no_cross_play == p2.no_cross_play and p1.want_relaxed == p2.want_relaxed and
+            p1.no_emotional_heavy == p2.no_emotional_heavy and
+            p1.can_be_killer == p2.can_be_killer and p1.wants_killer == p2.wants_killer and
+            p1.rejects_killer == p2.rejects_killer and
+            p1.wants_lead == p2.wants_lead and p1.no_lead == p2.no_lead)
+
+def interactive_mode():
+    print(BANNER)
+    print("  面向 DM / 车头 / 剧本杀群管理员")
+    print("  输入数据 → 智能匹配 → 一键复制微信群文案")
+    print()
+
+    script_name = input_with_default("📝 剧本名称（可选）", "未命名剧本")
+    print()
+
+    characters = []
+    players = []
+
+    load_data = input_with_default("📂 是否从文件导入数据？(y/n)", "n")
+    if load_data.lower() in ("y", "yes", "是"):
+        print("  支持格式：txt（每行一条）或 csv（逗号分隔）")
+        char_file = input("  角色文件路径（留空跳过）: ").strip().strip('"')
+        if char_file and os.path.isfile(char_file):
+            try:
+                characters = import_characters(char_file)
+                print(f"  ✅ 已导入 {len(characters)} 个角色")
+            except Exception as e:
+                print(f"  ❌ 导入失败：{e}")
+
+        player_file = input("  玩家文件路径（留空跳过）: ").strip().strip('"')
+        if player_file and os.path.isfile(player_file):
+            try:
+                players = import_players(player_file)
+                print(f"  ✅ 已导入 {len(players)} 位玩家")
+            except Exception as e:
+                print(f"  ❌ 导入失败：{e}")
+
+        if not characters:
+            print("\n  角色未导入，转入手动录入")
+            characters = build_characters_interactive()
+
+        if not players:
+            print(f"\n  玩家未导入，转入手动录入（需 {len(characters)} 人）")
+            players = build_players_interactive(len(characters))
+    else:
+        characters = build_characters_interactive()
+        if not characters:
+            print("❌ 至少需要录入一个角色")
+            return
+        players = build_players_interactive(len(characters))
+
+    if not characters:
+        print("❌ 至少需要录入一个角色")
+        return
 
     if len(players) < len(characters):
         print(f"\n⚠️ 只录入了 {len(players)} 位玩家，角色有 {len(characters)} 个")
         print("   将按现有玩家分配，剩余角色留空")
 
+    print(f"\n✅ 已录入 {len(characters)} 个角色：")
+    print_character_list(characters)
+
     print(f"\n✅ 已录入 {len(players)} 位玩家：")
     for p in players:
-        info = []
-        if p.gender:
-            info.append("男" if p.gender == "male" else "女")
-        if p.is_newbie:
-            info.append("新手")
-        else:
-            info.append("老手")
-        if p.no_cross_play:
-            info.append("拒反串")
-        else:
-            info.append("可反串")
-        if p.want_relaxed:
-            info.append("想轻松")
-        if p.no_emotional_heavy:
-            info.append("拒情感重压")
-        if p.wants:
-            info.append("想要:" + ",".join(p.wants))
-        if p.rejects:
-            info.append("拒绝:" + ",".join(p.rejects))
-        if p.accepts:
-            info.append("接受:" + ",".join(p.accepts))
-        if p.wants_killer:
-            info.append("要凶手")
-        elif p.can_be_killer:
-            info.append("可凶手")
-        else:
-            info.append("拒凶手")
-        if p.wants_lead:
-            info.append("要C位")
-        elif p.no_lead:
-            info.append("拒C位")
-        print(f"   {p.name}: {' | '.join(info)}")
+        print(f"   {format_player_summary(p)}")
 
-    # 计算分配
     print("\n🔄 正在匹配最优分配方案...")
     try:
         plans = find_best_assignments(players, characters, top_n=3)
@@ -597,44 +993,45 @@ def interactive_mode():
         print(f"❌ {e}")
         return
 
-    # 输出结果
     print_all_plans(plans)
 
-    # 微信群文案
+    wechat_text = generate_wechat_text(plans[0], script_name)
     print(f"\n{'='*50}")
     print("  💬 微信群分角确认文案（可直接复制）")
     print(f"{'='*50}")
-    wechat_text = generate_wechat_text(plans[0], script_name)
     print()
     print(wechat_text)
-    print()
 
-    # 保存到文件
-    save = input_with_default("\n💾 是否保存结果到文件？(y/n)", "n")
-    if save.lower() in ("y", "yes", "是"):
-        filename = f"分角结果_{script_name}.txt"
-        with open(filename, "w", encoding="utf-8") as f:
-            f.write(f"剧本：{script_name}\n")
-            f.write(f"角色数：{len(characters)}  玩家数：{len(players)}\n\n")
-            for idx, plan in enumerate(plans, start=1):
-                f.write(f"\n{'='*50}\n")
-                f.write(f"  方案{idx}：{'主方案' if idx == 1 else f'备选{idx-1}'}\n")
-                f.write(f"{'='*50}\n\n")
-                for a in plan:
-                    f.write(f"{a.player.name} → {a.character.code}（{a.score:.0f}分）\n")
-                    if a.reasons:
-                        f.write(f"  理由：{'; '.join(a.reasons)}\n")
-                    if a.conflicts:
-                        f.write(f"  冲突：{'; '.join(a.conflicts)}\n")
-                    f.write("\n")
+    while True:
+        print(f"\n{'='*50}")
+        print("  🛠️ 后续操作")
+        print(f"{'='*50}")
+        print("  1 - 临时换人/鸽车")
+        print("  2 - 保存结果到文件")
+        print("  3 - 导出角色/玩家模板")
+        print("  0 - 完成退出")
+        print()
 
-            f.write(f"\n{'='*50}\n")
-            f.write("  微信群确认文案\n")
-            f.write(f"{'='*50}\n\n")
-            f.write(wechat_text)
-            f.write("\n")
+        choice = input_with_default("选择操作", "0")
 
-        print(f"✅ 已保存到 {filename}")
+        if choice == "1":
+            plans, players = swap_mode(plans, characters, players, script_name)
+
+        elif choice == "2":
+            filename = input_with_default("💾 保存文件名", f"分角结果_{script_name}.txt")
+            main_summary = generate_summary(plans[0], "主方案")
+            export_results(filename, script_name, characters, players, plans,
+                           generate_wechat_text(plans[0], script_name), main_summary)
+            print(f"✅ 已保存到 {filename}")
+
+        elif choice == "3":
+            tpl_file = input_with_default("📄 模板文件名", f"模板_{script_name}.txt")
+            export_input_template(tpl_file)
+            print(f"✅ 模板已导出到 {tpl_file}")
+            print("  填写后可用文件导入功能加载")
+
+        elif choice == "0":
+            break
 
     print("\n👋 分角完成！祝开本顺利~")
 
@@ -652,9 +1049,9 @@ SAMPLE_SCRIPT = {
     ],
     "players": [
         "阿宁 想要推理/拒绝反串/可接受凶手",
-        "小周 新手/想轻松/不要情感重压",
+        "小周 新手/想轻松/不要情感重压/不要凶手",
         "老王 老手/想要推理/想玩凶手/拒绝反串",
-        "丽丽 想要情感/喜欢沉浸/可反串",
+        "丽丽 想要情感/喜欢沉浸/可反串/拒绝凶手",
         "大飞 欢乐/机制/不玩情感",
         "小美 新手/想轻松/想要治愈",
     ]
@@ -665,11 +1062,8 @@ def demo_mode():
     print("  🎮 演示模式 - 使用示例剧本《雾夜推理社》")
     print()
 
-    characters = []
-    for line in SAMPLE_SCRIPT["characters"]:
-        c = parse_character(line)
-        if c:
-            characters.append(c)
+    characters = [parse_character(line) for line in SAMPLE_SCRIPT["characters"]]
+    characters = [c for c in characters if c]
 
     players = []
     for line in SAMPLE_SCRIPT["players"]:
@@ -677,68 +1071,43 @@ def demo_mode():
         players.append(parse_player_preference(name, pref))
 
     print("🎭 角色列表：")
-    for c in characters:
-        gender_str = "男" if c.gender == "male" else ("女" if c.gender == "female" else "?")
-        extra = []
-        if c.is_killer:
-            extra.append("🔪凶手")
-        if c.is_lead:
-            extra.append("⭐C位")
-        if c.is_emotional_heavy:
-            extra.append("💧情感重")
-        if c.is_newbie_friendly is False:
-            extra.append("⚠️非新手")
-        print(f"   [{gender_str}] {c.code} - {' '.join(c.tags)} {' '.join(extra)}")
+    print_character_list(characters)
 
     print("\n👥 玩家列表：")
     for p in players:
-        info = []
-        if p.gender:
-            info.append("男" if p.gender == "male" else "女")
-        if p.is_newbie:
-            info.append("新手")
-        else:
-            info.append("老手")
-        if p.no_cross_play:
-            info.append("拒反串")
-        else:
-            info.append("可反串")
-        if p.want_relaxed:
-            info.append("想轻松")
-        if p.no_emotional_heavy:
-            info.append("拒情感重压")
-        if p.wants:
-            info.append("想要:" + ",".join(p.wants))
-        if p.rejects:
-            info.append("拒绝:" + ",".join(p.rejects))
-        if p.accepts:
-            info.append("接受:" + ",".join(p.accepts))
-        if p.wants_killer:
-            info.append("要凶手")
-        elif p.can_be_killer:
-            info.append("可凶手")
-        else:
-            info.append("拒凶手")
-        if p.wants_lead:
-            info.append("要C位")
-        elif p.no_lead:
-            info.append("拒C位")
-        print(f"   {p.name}: {' | '.join(info)}")
+        print(f"   {format_player_summary(p)}")
 
     print("\n🔄 正在匹配最优分配方案...")
     plans = find_best_assignments(players, characters, top_n=3)
 
     print_all_plans(plans)
 
+    wechat_text = generate_wechat_text(plans[0], SAMPLE_SCRIPT["name"])
     print(f"\n{'='*50}")
     print("  💬 微信群分角确认文案（可直接复制）")
     print(f"{'='*50}")
     print()
-    print(generate_wechat_text(plans[0], SAMPLE_SCRIPT["name"]))
-    print()
+    print(wechat_text)
 
-    print("💡 提示：运行 python fenjiao.py 进入交互模式，录入你自己的剧本和玩家")
-    print("    或者运行 python fenjiao.py --demo 再看一次演示")
+    print(f"\n{'='*50}")
+    print("  💾 演示：导出结果到文件")
+    print(f"{'='*50}")
+    demo_file = f"分角结果_{SAMPLE_SCRIPT['name']}_demo.txt"
+    main_summary = generate_summary(plans[0], "主方案")
+    export_results(demo_file, SAMPLE_SCRIPT["name"], characters, players, plans, wechat_text, main_summary)
+    print(f"  ✅ 已导出到 {demo_file}")
+
+    print(f"\n{'='*50}")
+    print("  💾 演示：导出输入模板")
+    print(f"{'='*50}")
+    tpl_file = f"模板_{SAMPLE_SCRIPT['name']}_demo.txt"
+    export_input_template(tpl_file)
+    print(f"  ✅ 模板已导出到 {tpl_file}")
+
+    print("\n💡 提示：")
+    print("  python fenjiao.py          交互模式（支持文件导入/换人）")
+    print("  python fenjiao.py --demo   演示模式")
+    print("  python fenjiao.py --help   帮助")
 
 # ===================== 入口 =====================
 
@@ -753,6 +1122,11 @@ def main():
             print("  python fenjiao.py          交互模式（默认）")
             print("  python fenjiao.py --demo   演示模式")
             print("  python fenjiao.py --help   显示帮助")
+            print()
+            print("文件格式：")
+            print("  角色文件（txt/csv）：每行一个角色，格式：角色代号 性别 标签...")
+            print("  玩家文件（txt/csv）：每行一个玩家，格式：玩家名 偏好1/偏好2/...")
+            print("  # 开头的行为注释")
             return
 
     try:
